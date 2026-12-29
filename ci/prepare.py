@@ -34,6 +34,7 @@ out.mkdir()
 with zipfile.ZipFile(out/'Renegade-Media-Preview3-test-source.zip', 'w', zipfile.ZIP_DEFLATED, strict_timestamps=False) as sourcezip:
     for p in sorted(dest.rglob('*')):
         if p.is_file():
-            assert p.name not in {'local.properties','local.dev.properties','keys.properties'} and p.suffix not in {'.jks','.keystore','.p12'}
+            assert p.name not in {'local.properties','local.dev.properties','keys.properties'}
+            assert p.suffix not in {'.jks','.keystore','.p12'} or p.relative_to(dest).as_posix() == 'app/src/test/resources/subtitle-redirect-test.p12'
             sourcezip.write(p, 'Renegade-Media-Android-1.0-Preview3-Test/'+p.relative_to(dest).as_posix())
 print('Verified pinned source, overlay and clean corresponding-source ZIP')
