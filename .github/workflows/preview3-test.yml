@@ -1,0 +1,128 @@
+name: Renegade Media Preview 3 Test
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/preview3-test.yml', 'ci/**']
+permissions:
+  contents: read
+concurrency:
+  group: renegade-preview3-test
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    env:
+      CI_USE_DEBUG_SIGNING: "true"
+      CMAKE_BUILD_PARALLEL_LEVEL: "2"
+      MALLOC_ARENA_MAX: "2"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare pinned source and tested overlay
+        run: |
+          curl --fail --location --retry 3 https://github.com/Fudmonk95/Renegade-Media/releases/download/v1.0.0-preview.1/Renegade-Media-Android-1.0-Preview-source.zip -o original.zip
+          python3 ci/prepare.py original.zip
+          rm original.zip
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.3"
+          cache: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Prepare Android native toolchain
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /opt/ghc
+          if [ -d "$ANDROID_HOME/ndk" ]; then
+            find "$ANDROID_HOME/ndk" -mindepth 1 -maxdepth 1 -type d ! -name 29.0.14206865 -exec sudo rm -rf {} +
+          fi
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ca-certificates curl git unzip zip python3 make gcc g++ pkg-config perl autoconf automake libtool patch openssl file xz-utils
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-36" "build-tools;36.0.0" "ndk;29.0.14206865" "cmake;3.22.1"
+          java -version
+          go version
+          df -h
+      - name: Test and build both ARM APKs
+        working-directory: source
+        env:
+          GOOGLE_DRIVE_CLIENT_ID: ${{ secrets.GOOGLE_DRIVE_CLIENT_ID }}
+          GOOGLE_DRIVE_CLIENT_SECRET: ${{ secrets.GOOGLE_DRIVE_CLIENT_SECRET }}
+        run: |
+          cat > local.properties <<EOF
+          sdk.dir=$ANDROID_HOME
+          DOVI_NATIVE_ENABLED=true
+          DOVI_EXTRACTOR_HOOK_READY=true
+          DOVI_ENABLE_REAL_LINK=true
+          DOVI_LIBDOVI_PREBUILT_ROOT=DV7/libdovi
+          EOF
+          chmod +x gradlew
+          FLAGS=(--no-daemon --max-workers=1 --console=plain --stacktrace
+            '-Dorg.gradle.jvmargs=-Xmx8g -XX:MaxMetaspaceSize=1536m -Dfile.encoding=UTF-8 -XX:+UseG1GC'
+            -Pkotlin.compiler.execution.strategy=in-process -Pkotlin.incremental=false
+            -PlivetvTestBuild=true -PlivetvVersionName=1.0.0-renegade-preview.3-test)
+          ./gradlew "${FLAGS[@]}" :app:testFullReleaseUnitTest \
+            --tests 'com.nuvio.tv.livetv.model.UkLineupTest' \
+            --tests 'com.nuvio.tv.livetv.ui.ChannelSortingReuseTest' \
+            --tests 'com.nuvio.tv.livetv.crash.VpnPhoneImportServerTest' \
+            --tests 'com.nuvio.tv.livetv.sync.DriveVpnPrivacyTest' \
+            --tests 'com.nuvio.tv.livetv.sync.DriveBackupReadTest'
+          ./gradlew "${FLAGS[@]}" :app:assembleFullRelease
+      - name: Verify, name and package APKs
+        working-directory: source
+        run: |
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          for abi in armeabi-v7a arm64-v8a; do
+            mapfile -t candidates < <(find app/build/outputs/apk/full/release -type f -name "*$abi*.apk")
+            [[ "${#candidates[@]}" == 1 ]]
+            apk="${candidates[0]}"
+            "$tools/apksigner" verify --verbose "$apk"
+            "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/badging"
+            grep -F "package: name='com.renegademedia.tv.test'" "$RUNNER_TEMP/badging"
+            grep -F "application-label:'Renegade Media Test'" "$RUNNER_TEMP/badging"
+            grep -Fx "native-code: '$abi'" "$RUNNER_TEMP/badging"
+            unzip -Z1 "$apk" > "$RUNNER_TEMP/apk-files"
+            grep -Fx "lib/$abi/libnuvio-openvpn.so" "$RUNNER_TEMP/apk-files"
+            grep -Fx "lib/$abi/libnuvio-http-vpn.so" "$RUNNER_TEMP/apk-files"
+            case "$abi" in
+              armeabi-v7a) name=Renegade-Media-Test-FireTV.apk ;;
+              arm64-v8a) name=Renegade-Media-Test-Android64.apk ;;
+            esac
+            cp "$apk" "../out/$name"
+          done
+          python3 vpn-android/ci/package-openvpn2-sources.py --output "$GITHUB_WORKSPACE/out/openvpn2-corresponding-source.tar.gz"
+          cd ../out
+          sha256sum *.apk *.zip *.tar.gz > SHA256SUMS
+          ls -lh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Renegade-Media-Preview3-Test
+          path: out/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
+  publish-test:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Renegade-Media-Preview3-Test
+          path: out
+      - name: Publish separate test pre-release, never latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd out
+          sha256sum -c SHA256SUMS
+          tag="preview3-test-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false \
+            --title "Renegade Media Preview 3 Test ($GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT)" \
+            --notes "Separate test package com.renegademedia.tv.test. Fire TV ARM32 and ARM64 APKs. Signed with a temporary test certificate; future builds may require uninstalling only the test app. Existing Preview 1 release unchanged. Real-device VPN, playback, guide and sync are not yet verified. No IPTV or VPN account credentials included. Corresponding source included." \
+            *.apk *.zip *.tar.gz SHA256SUMS
